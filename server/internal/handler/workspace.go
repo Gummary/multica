@@ -1343,11 +1343,50 @@ func (h *Handler) DeleteWorkspace(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Stop remote work before deleting the only durable session journal.
-	// A pending step/cancellation leaves the workspace intact for a safe retry.
-	if err := h.prepareQoderWorkspaceDeletion(r.Context(), uuidToString(requester.WorkspaceID)); err != nil {
+	err := h.deleteWorkspaceData(r.Context(), requester.WorkspaceID, requestUserID(r))
+	var stepErr workspaceDeleteStepError
+	switch {
+	case errors.Is(err, errWorkspaceDeleteQoderPending):
 		writeError(w, http.StatusConflict, "Qoder cleanup is pending; retry workspace deletion shortly")
 		return
+	case errors.As(err, &stepErr):
+		failWorkspaceDelete(w, r, workspaceID, stepErr.step, stepErr.err)
+		return
+	case err != nil:
+		slog.Warn("workspace delete failed", append(logger.RequestAttrs(r), "error", err, "workspace_id", workspaceID)...)
+		writeError(w, http.StatusInternalServerError, "failed to delete workspace")
+		return
+	}
+
+	slog.Info("workspace deleted", append(logger.RequestAttrs(r), "workspace_id", workspaceID)...)
+	w.WriteHeader(http.StatusNoContent)
+}
+
+// errWorkspaceDeleteQoderPending means remote Qoder work is still being
+// stopped; the workspace is untouched and the delete can be retried shortly.
+var errWorkspaceDeleteQoderPending = errors.New("Qoder cleanup is pending")
+
+// workspaceDeleteStepError names the teardown step that failed. The
+// transaction rolled back, so the workspace is untouched.
+type workspaceDeleteStepError struct {
+	step string
+	err  error
+}
+
+func (e workspaceDeleteStepError) Error() string { return e.step + ": " + e.err.Error() }
+func (e workspaceDeleteStepError) Unwrap() error { return e.err }
+
+// deleteWorkspaceData tears a workspace down and runs the post-commit side
+// effects: runtime invalidation, stored object purge, the workspace:deleted
+// event and daemon refreshes. DeleteWorkspace and account deletion
+// (MUL-10578), which removes the workspaces nobody else belongs to, share it.
+// actorUserID is who the workspace:deleted event is attributed to.
+func (h *Handler) deleteWorkspaceData(ctx context.Context, wsID pgtype.UUID, actorUserID string) error {
+	workspaceID := uuidToString(wsID)
+	// Stop remote work before deleting the only durable session journal.
+	// A pending step/cancellation leaves the workspace intact for a safe retry.
+	if err := h.prepareQoderWorkspaceDeletion(ctx, uuidToString(wsID)); err != nil {
+		return errWorkspaceDeleteQoderPending
 	}
 
 	// Invalidate membership cache for all workspace members before deletion.
@@ -1355,11 +1394,11 @@ func (h *Handler) DeleteWorkspace(w http.ResponseWriter, r *http.Request) {
 	// orphans (downstream lookups for the deleted workspace will fail), but
 	// proactive invalidation prevents any stale-access window up to TTL.
 	var affectedUserIDs []string
-	if members, err := h.Queries.ListMembers(r.Context(), requester.WorkspaceID); err == nil {
+	if members, err := h.Queries.ListMembers(ctx, wsID); err == nil {
 		affectedUserIDs = make([]string, 0, len(members))
 		for _, m := range members {
 			userID := uuidToString(m.UserID)
-			h.MembershipCache.Invalidate(r.Context(), userID, workspaceID)
+			h.MembershipCache.Invalidate(ctx, userID, workspaceID)
 			affectedUserIDs = append(affectedUserIDs, userID)
 		}
 	}
@@ -1378,13 +1417,11 @@ func (h *Handler) DeleteWorkspace(w http.ResponseWriter, r *http.Request) {
 	// delete window would otherwise slip in a session nobody locked, and its
 	// restore would outlive the cascade the same way. Holding the workspace row
 	// FOR UPDATE blocks that insert on its workspace FK (FOR KEY SHARE).
-	tx, err := h.TxStarter.Begin(r.Context())
+	tx, err := h.TxStarter.Begin(ctx)
 	if err != nil {
-		slog.Warn("begin workspace delete tx failed", append(logger.RequestAttrs(r), "error", err, "workspace_id", workspaceID)...)
-		writeError(w, http.StatusInternalServerError, "failed to delete workspace")
-		return
+		return workspaceDeleteStepError{step: "begin", err: err}
 	}
-	defer tx.Rollback(r.Context())
+	defer tx.Rollback(ctx)
 	qtx := h.Queries.WithTx(tx)
 	var sourceContextAttachmentURLs []string
 	var sourceContextIntentURLs []string
@@ -1394,42 +1431,35 @@ func (h *Handler) DeleteWorkspace(w http.ResponseWriter, r *http.Request) {
 	// It caps waiting for a lock, not the teardown work itself — deleting a
 	// large workspace is allowed to take as long as it takes.
 	lockTimeoutMs := int(effectiveWorkspaceDeleteLockTimeout() / time.Millisecond)
-	if _, err := tx.Exec(r.Context(), fmt.Sprintf("SET LOCAL lock_timeout = %d", lockTimeoutMs)); err != nil {
-		failWorkspaceDelete(w, r, workspaceID, "set lock timeout", err)
-		return
+	if _, err := tx.Exec(ctx, fmt.Sprintf("SET LOCAL lock_timeout = %d", lockTimeoutMs)); err != nil {
+		return workspaceDeleteStepError{step: "set lock timeout", err: err}
 	}
 
-	if _, err := qtx.LockWorkspaceForDelete(r.Context(), requester.WorkspaceID); err != nil {
-		failWorkspaceDelete(w, r, workspaceID, "lock workspace", err)
-		return
+	if _, err := qtx.LockWorkspaceForDelete(ctx, wsID); err != nil {
+		return workspaceDeleteStepError{step: "lock workspace", err: err}
 	}
 	// Take a best-effort snapshot for post-commit daemon invalidation. Runtime
 	// registration does not participate in the workspace delete lock protocol,
 	// so PR1 retains the heartbeat lookup as the correctness fallback for a
 	// registration that races this snapshot.
-	runtimeIDs, err := qtx.ListAgentRuntimeIDsByWorkspace(r.Context(), requester.WorkspaceID)
+	runtimeIDs, err := qtx.ListAgentRuntimeIDsByWorkspace(ctx, wsID)
 	if err != nil {
-		failWorkspaceDelete(w, r, workspaceID, "list runtimes", err)
-		return
+		return workspaceDeleteStepError{step: "list runtimes", err: err}
 	}
 
-	if _, err := qtx.LockChatSessionsByWorkspace(r.Context(), requester.WorkspaceID); err != nil {
-		failWorkspaceDelete(w, r, workspaceID, "lock chat sessions", err)
-		return
+	if _, err := qtx.LockChatSessionsByWorkspace(ctx, wsID); err != nil {
+		return workspaceDeleteStepError{step: "lock chat sessions", err: err}
 	}
-	if sourceContextAttachmentURLs, err = qtx.ListSourceContextAttachmentURLsByWorkspace(r.Context(), requester.WorkspaceID); err != nil {
-		failWorkspaceDelete(w, r, workspaceID, "list source context attachment objects", err)
-		return
+	if sourceContextAttachmentURLs, err = qtx.ListSourceContextAttachmentURLsByWorkspace(ctx, wsID); err != nil {
+		return workspaceDeleteStepError{step: "list source context attachment objects", err: err}
 	}
-	if sourceContextIntentURLs, err = qtx.ListSourceContextObjectIntentURLsByWorkspace(r.Context(), requester.WorkspaceID); err != nil {
-		failWorkspaceDelete(w, r, workspaceID, "list source context pending objects", err)
-		return
+	if sourceContextIntentURLs, err = qtx.ListSourceContextObjectIntentURLsByWorkspace(ctx, wsID); err != nil {
+		return workspaceDeleteStepError{step: "list source context pending objects", err: err}
 	}
 
 	// Keep the relationship graph in the application layer. Each step is a
 	// set-based delete scoped by workspace_id; the legacy cascades remain only
 	// as an expand-phase safety net until a later schema contract.
-	ctx := r.Context()
 	deleteSteps := []struct {
 		name string
 		run  func() error
@@ -1443,11 +1473,11 @@ func (h *Handler) DeleteWorkspace(w http.ResponseWriter, r *http.Request) {
 			// transaction. Must run before anything sweeps tasks — see
 			// lockWorkspaceTaskOwners.
 			name: "lock task owners",
-			run:  func() error { return lockWorkspaceTaskOwners(ctx, qtx, requester.WorkspaceID) },
+			run:  func() error { return lockWorkspaceTaskOwners(ctx, qtx, wsID) },
 		},
 		{
 			name: "prepare relationship graph",
-			run:  func() error { return qtx.PrepareWorkspaceDeletionLinks(ctx, requester.WorkspaceID) },
+			run:  func() error { return qtx.PrepareWorkspaceDeletionLinks(ctx, wsID) },
 		},
 		{
 			// These FK-free intents deliberately survive the transaction so the
@@ -1458,25 +1488,25 @@ func (h *Handler) DeleteWorkspace(w http.ResponseWriter, r *http.Request) {
 				if !h.seatCapacityEnabled() {
 					return nil
 				}
-				if err := qtx.DeleteSeatCapacityConfirmIntentsForWorkspaceDeletion(ctx, requester.WorkspaceID); err != nil {
+				if err := qtx.DeleteSeatCapacityConfirmIntentsForWorkspaceDeletion(ctx, wsID); err != nil {
 					return err
 				}
-				if err := qtx.PrepareSeatCapacityOperationReleasesForWorkspaceDeletion(ctx, requester.WorkspaceID); err != nil {
+				if err := qtx.PrepareSeatCapacityOperationReleasesForWorkspaceDeletion(ctx, wsID); err != nil {
 					return err
 				}
-				if err := qtx.PrepareSeatCapacityInvitationReleasesForWorkspaceDeletion(ctx, requester.WorkspaceID); err != nil {
+				if err := qtx.PrepareSeatCapacityInvitationReleasesForWorkspaceDeletion(ctx, wsID); err != nil {
 					return err
 				}
-				return qtx.PrepareSeatCapacityMemberReleasesForWorkspaceDeletion(ctx, requester.WorkspaceID)
+				return qtx.PrepareSeatCapacityMemberReleasesForWorkspaceDeletion(ctx, wsID)
 			},
 		},
 		{
 			name: "delete chat supplements",
-			run:  func() error { return qtx.DeleteChatTaskSupplementsByWorkspace(ctx, requester.WorkspaceID) },
+			run:  func() error { return qtx.DeleteChatTaskSupplementsByWorkspace(ctx, wsID) },
 		},
 		{
 			name: "delete chat pins",
-			run:  func() error { return qtx.DeleteChatPinnedAgentsByWorkspace(ctx, requester.WorkspaceID) },
+			run:  func() error { return qtx.DeleteChatPinnedAgentsByWorkspace(ctx, wsID) },
 		},
 		{
 			// This is the first stage that touches usage rollups. Keep the
@@ -1492,71 +1522,71 @@ func (h *Handler) DeleteWorkspace(w http.ResponseWriter, r *http.Request) {
 			// task_usage. Replaces both the task-keyed arms of the old leaf
 			// data statement and the separate whole-workspace task delete.
 			name: "delete tasks",
-			run:  func() error { return deleteWorkspaceTasks(ctx, qtx, requester.WorkspaceID) },
+			run:  func() error { return deleteWorkspaceTasks(ctx, qtx, wsID) },
 		},
 		{
 			name: "delete Qoder Cloud Agents connection",
 			run: func() error {
-				if _, err := tx.Exec(ctx, `DELETE FROM daemon_token WHERE id IN (SELECT token_id FROM cloud_agent_connection WHERE provider='qoder_cloud' AND workspace_id=$1)`, requester.WorkspaceID); err != nil {
+				if _, err := tx.Exec(ctx, `DELETE FROM daemon_token WHERE id IN (SELECT token_id FROM cloud_agent_connection WHERE provider='qoder_cloud' AND workspace_id=$1)`, wsID); err != nil {
 					return err
 				}
-				_, err := tx.Exec(ctx, `DELETE FROM cloud_agent_connection WHERE provider='qoder_cloud' AND workspace_id=$1`, requester.WorkspaceID)
+				_, err := tx.Exec(ctx, `DELETE FROM cloud_agent_connection WHERE provider='qoder_cloud' AND workspace_id=$1`, wsID)
 				return err
 			},
 		},
 		{
 			name: "delete leaf data",
-			run:  func() error { return qtx.DeleteWorkspaceLeafData(ctx, requester.WorkspaceID) },
+			run:  func() error { return qtx.DeleteWorkspaceLeafData(ctx, wsID) },
 		},
 		{
 			name: "delete autopilot runs",
-			run:  func() error { return qtx.DeleteWorkspaceAutopilotRuns(ctx, requester.WorkspaceID) },
+			run:  func() error { return qtx.DeleteWorkspaceAutopilotRuns(ctx, wsID) },
 		},
 		{
 			name: "delete autopilot quota reservations",
-			run:  func() error { return qtx.DeleteWorkspaceAutopilotQuotaReservations(ctx, requester.WorkspaceID) },
+			run:  func() error { return qtx.DeleteWorkspaceAutopilotQuotaReservations(ctx, wsID) },
 		},
 		{
 			name: "delete autopilot quota periods",
-			run:  func() error { return qtx.DeleteWorkspaceAutopilotQuotaPeriods(ctx, requester.WorkspaceID) },
+			run:  func() error { return qtx.DeleteWorkspaceAutopilotQuotaPeriods(ctx, wsID) },
 		},
 		{
 			name: "delete app tool call quota periods",
-			run:  func() error { return qtx.DeleteWorkspaceAppToolCallQuotaPeriods(ctx, requester.WorkspaceID) },
+			run:  func() error { return qtx.DeleteWorkspaceAppToolCallQuotaPeriods(ctx, wsID) },
 		},
 		{
 			name: "delete entitlement limit overages",
-			run:  func() error { return qtx.DeleteWorkspaceEntitlementLimitOverages(ctx, requester.WorkspaceID) },
+			run:  func() error { return qtx.DeleteWorkspaceEntitlementLimitOverages(ctx, wsID) },
 		},
 		{
 			name: "delete entitlement feature attempts",
-			run:  func() error { return qtx.DeleteWorkspaceEntitlementFeatureAttempts(ctx, requester.WorkspaceID) },
+			run:  func() error { return qtx.DeleteWorkspaceEntitlementFeatureAttempts(ctx, wsID) },
 		},
 		{
 			name: "delete dashboard range views",
-			run:  func() error { return qtx.DeleteWorkspaceDashboardRangeViews(ctx, requester.WorkspaceID) },
+			run:  func() error { return qtx.DeleteWorkspaceDashboardRangeViews(ctx, wsID) },
 		},
 		{
 			name: "delete chat messages",
-			run:  func() error { return qtx.DeleteWorkspaceChatMessages(ctx, requester.WorkspaceID) },
+			run:  func() error { return qtx.DeleteWorkspaceChatMessages(ctx, wsID) },
 		},
 		{
 			name: "delete communication roots",
-			run:  func() error { return qtx.DeleteWorkspaceCommunicationRoots(ctx, requester.WorkspaceID) },
+			run:  func() error { return qtx.DeleteWorkspaceCommunicationRoots(ctx, wsID) },
 		},
 		{
 			name: "delete comments",
-			run:  func() error { return qtx.DeleteWorkspaceComments(ctx, requester.WorkspaceID) },
+			run:  func() error { return qtx.DeleteWorkspaceComments(ctx, wsID) },
 		},
 		{
 			// Teardown mode keeps the triggers from logging the deletes above
 			// and below; this clears what normal writes logged before.
 			name: "delete search index changes",
-			run:  func() error { return qtx.DeleteWorkspaceSearchIndexChanges(ctx, requester.WorkspaceID) },
+			run:  func() error { return qtx.DeleteWorkspaceSearchIndexChanges(ctx, wsID) },
 		},
 		{
 			name: "delete search access markers",
-			run:  func() error { return qtx.DeleteWorkspaceMemberSearchAccess(ctx, requester.WorkspaceID) },
+			run:  func() error { return qtx.DeleteWorkspaceMemberSearchAccess(ctx, wsID) },
 		},
 		// Keep source-context object intents after the workspace row is gone.
 		// They are the durable retry ledger for an upload that began before the
@@ -1566,18 +1596,18 @@ func (h *Handler) DeleteWorkspace(w http.ResponseWriter, r *http.Request) {
 		// crash window permanently leak the late object.
 		{
 			name: "delete source context attachments",
-			run:  func() error { return qtx.DeleteSourceContextAttachmentsByWorkspace(ctx, requester.WorkspaceID) },
+			run:  func() error { return qtx.DeleteSourceContextAttachmentsByWorkspace(ctx, wsID) },
 		},
 		{
 			name: "delete source contexts",
 			run: func() error {
-				_, err := qtx.DeleteIssueSourceContextsForWorkspace(ctx, requester.WorkspaceID)
+				_, err := qtx.DeleteIssueSourceContextsForWorkspace(ctx, wsID)
 				return err
 			},
 		},
 		{
 			name: "delete issue roots",
-			run:  func() error { return qtx.DeleteWorkspaceIssueRoots(ctx, requester.WorkspaceID) },
+			run:  func() error { return qtx.DeleteWorkspaceIssueRoots(ctx, wsID) },
 		},
 		{
 			// issue_status carries no foreign key by project rule, so its rows
@@ -1586,7 +1616,7 @@ func (h *Handler) DeleteWorkspace(w http.ResponseWriter, r *http.Request) {
 			// (MUL-6243)
 			name: "delete issue statuses",
 			run: func() error {
-				return qtx.DeleteIssueStatusEntriesForWorkspace(ctx, requester.WorkspaceID)
+				return qtx.DeleteIssueStatusEntriesForWorkspace(ctx, wsID)
 			},
 		},
 		{
@@ -1594,91 +1624,86 @@ func (h *Handler) DeleteWorkspace(w http.ResponseWriter, r *http.Request) {
 			// value only, so it is swept alongside the catalog. (MUL-7420)
 			name: "delete issue workflows",
 			run: func() error {
-				return qtx.DeleteIssueWorkflowsForWorkspace(ctx, requester.WorkspaceID)
+				return qtx.DeleteIssueWorkflowsForWorkspace(ctx, wsID)
 			},
 		},
 		{
 			name: "delete docs",
-			run:  func() error { return qtx.DeleteWorkspaceDocs(ctx, requester.WorkspaceID) },
+			run:  func() error { return qtx.DeleteWorkspaceDocs(ctx, wsID) },
 		},
 		{
 			name: "delete autopilot children",
-			run:  func() error { return qtx.DeleteWorkspaceAutopilotChildren(ctx, requester.WorkspaceID) },
+			run:  func() error { return qtx.DeleteWorkspaceAutopilotChildren(ctx, wsID) },
 		},
 		{
 			name: "delete autopilots",
-			run:  func() error { return qtx.DeleteWorkspaceAutopilots(ctx, requester.WorkspaceID) },
+			run:  func() error { return qtx.DeleteWorkspaceAutopilots(ctx, wsID) },
 		},
 		{
 			name: "delete pull requests",
-			run:  func() error { return qtx.DeleteWorkspacePullRequests(ctx, requester.WorkspaceID) },
+			run:  func() error { return qtx.DeleteWorkspacePullRequests(ctx, wsID) },
 		},
 		{
 			name: "delete integrations",
-			run:  func() error { return qtx.DeleteWorkspaceConnections(ctx, requester.WorkspaceID) },
+			run:  func() error { return qtx.DeleteWorkspaceConnections(ctx, wsID) },
 		},
 		{
 			name: "delete squads and skills",
-			run:  func() error { return qtx.DeleteWorkspaceSquadsAndSkills(ctx, requester.WorkspaceID) },
+			run:  func() error { return qtx.DeleteWorkspaceSquadsAndSkills(ctx, wsID) },
 		},
 		{
 			name: "delete plugin data",
-			run:  func() error { return qtx.DeleteWorkspacePluginData(ctx, requester.WorkspaceID) },
+			run:  func() error { return qtx.DeleteWorkspacePluginData(ctx, wsID) },
 		},
 		{
 			name: "delete agents",
-			run:  func() error { return qtx.DeleteWorkspaceAgents(ctx, requester.WorkspaceID) },
+			run:  func() error { return qtx.DeleteWorkspaceAgents(ctx, wsID) },
 		},
 		{
 			name: "delete runtimes and projects",
-			run:  func() error { return qtx.DeleteWorkspaceRuntimesAndProjects(ctx, requester.WorkspaceID) },
+			run:  func() error { return qtx.DeleteWorkspaceRuntimesAndProjects(ctx, wsID) },
 		},
 		{
 			name: "delete administration data",
-			run:  func() error { return qtx.DeleteWorkspaceAdministration(ctx, requester.WorkspaceID) },
+			run:  func() error { return qtx.DeleteWorkspaceAdministration(ctx, wsID) },
 		},
 		{
 			// The durable intent to delete everything under the workspace's
 			// storage prefix. It commits with the rows above, so the objects
 			// are purged even if this process dies before the pass below.
 			name: "record object purge",
-			run:  func() error { return qtx.RecordWorkspaceObjectPurge(ctx, requester.WorkspaceID) },
+			run:  func() error { return qtx.RecordWorkspaceObjectPurge(ctx, wsID) },
 		},
 		{
 			// At this point workspaceMember has resolved → workspaceID is a
 			// valid UUID, so reuse the resolved value. The existing final
 			// statement also sweeps any expand-phase compatibility leftovers.
 			name: "delete workspace",
-			run:  func() error { return qtx.DeleteWorkspace(ctx, requester.WorkspaceID) },
+			run:  func() error { return qtx.DeleteWorkspace(ctx, wsID) },
 		},
 	}
 	for _, step := range deleteSteps {
 		if err := step.run(); err != nil {
-			failWorkspaceDelete(w, r, workspaceID, step.name, err)
-			return
+			return workspaceDeleteStepError{step: step.name, err: err}
 		}
 	}
 
-	if err := tx.Commit(r.Context()); err != nil {
-		slog.Warn("commit workspace delete failed", append(logger.RequestAttrs(r), "error", err, "workspace_id", workspaceID)...)
-		writeError(w, http.StatusInternalServerError, "failed to delete workspace")
-		return
+	if err := tx.Commit(ctx); err != nil {
+		return workspaceDeleteStepError{step: "commit", err: err}
 	}
 	for _, runtimeID := range runtimeIDs {
 		h.NotifyRuntimeGone(uuidToString(runtimeID))
 	}
-	h.deleteS3Objects(r.Context(), append(sourceContextAttachmentURLs, sourceContextIntentURLs...))
+	h.deleteS3Objects(ctx, append(sourceContextAttachmentURLs, sourceContextIntentURLs...))
 	if h.WorkspaceObjectPurger != nil {
-		purgeCtx, cancel := context.WithTimeout(r.Context(), workspaceDeletePurgeBudget)
-		h.WorkspaceObjectPurger.PurgeNow(purgeCtx, requester.WorkspaceID)
+		purgeCtx, cancel := context.WithTimeout(ctx, workspaceDeletePurgeBudget)
+		h.WorkspaceObjectPurger.PurgeNow(purgeCtx, wsID)
 		cancel()
 	}
 
-	slog.Info("workspace deleted", append(logger.RequestAttrs(r), "workspace_id", workspaceID)...)
-	h.publish(protocol.EventWorkspaceDeleted, workspaceID, "member", requestUserID(r), map[string]any{
+	h.publish(protocol.EventWorkspaceDeleted, workspaceID, "member", actorUserID, map[string]any{
 		"workspace_id": workspaceID,
 	})
 	h.notifyDaemonWorkspacesChanged(affectedUserIDs...)
-
-	w.WriteHeader(http.StatusNoContent)
+	return nil
 }
