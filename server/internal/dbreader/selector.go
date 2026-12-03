@@ -38,6 +38,7 @@ var (
 	BusinessAgentTasks               = Business{label: "agent_tasks"}
 	BusinessAgentTaskUsage           = Business{label: "agent_task_usage"}
 	BusinessChatSessionList          = Business{label: "chat_session_list"}
+	BusinessArchivedInboxPage        = Business{label: "archived_inbox_page"}
 	businessUnknown                  = Business{label: "unknown"}
 )
 
